@@ -31,7 +31,7 @@ export function ChatArea() {
 
   const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
   const voiceAutoplay = useAppStore((s) => s.settings.voiceAutoplay);
-  const speechRef = useRef<{ id: string; conversation: string; offset: number } | null>(null);
+  const speechRef = useRef<{ id: string; conversation: string; offset: number; finished?: boolean } | null>(null);
 
   useEffect(() => {
     if (voiceOutputEnabled) useTtsStore.getState().warmUp();
@@ -61,9 +61,10 @@ export function ChatArea() {
       return;
     }
 
-    if (session && !streamState.isStreaming) {
-      speechRef.current = null;
+    if (session && !session.finished && !streamState.isStreaming) {
+      session.finished = true;
       if (last?.id !== session.id || last.role !== 'assistant') {
+        speechRef.current = null;
         tts.stop();
         return;
       }
