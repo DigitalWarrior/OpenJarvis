@@ -2,17 +2,38 @@ name: OpenJarvis Windows Voice Build
 
 on:
   workflow_dispatch:
+  push:
+    branches: [voice-low-latency]
 
 permissions:
   contents: read
 
 jobs:
+  test-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v10.3.3
+      - name: Install backend test dependencies
+        run: uv sync --extra dev --extra server --extra inference-cloud
+      - name: Build native extension
+        run: uv run maturin develop --manifest-path rust/crates/openjarvis-python/Cargo.toml
+      - name: Test genuine agent streaming and tool governance
+        run: uv run pytest tests/server/test_orchestrator_voice_stream.py tests/server/test_routes.py tests/agents/test_orchestrator.py -q --tb=short -m "not live and not cloud and not hub"
+
   build-windows:
+    needs: test-backend
     runs-on: windows-latest
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -56,7 +77,7 @@ jobs:
         shell: pwsh
         run: |
           $config = @{
-            version = "1.0.7"
+            version = "1.0.8"
             bundle = @{
               targets = @("nsis")
               createUpdaterArtifacts = $false
@@ -70,9 +91,20 @@ jobs:
         working-directory: frontend
         run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.custom.conf.json
 
+      - name: Package existing Python backend update
+        shell: pwsh
+        run: |
+          git diff --binary --output=backend-low-latency.patch c3872122eb440def7948d894d19df715d69ef5e2 HEAD -- src/openjarvis/agents/orchestrator.py src/openjarvis/server/routes.py
+          if ($LASTEXITCODE -ne 0) { throw "Backend patch creation failed" }
+          if ((Get-Item backend-low-latency.patch).Length -eq 0) { throw "Backend patch is empty" }
+          git apply --reverse --check backend-low-latency.patch
+          if ($LASTEXITCODE -ne 0) { throw "Backend patch validation failed" }
+
       - name: Upload Windows installer
         uses: actions/upload-artifact@v7
         with:
-          name: OpenJarvis-Windows-Voice-LowLatency
-          path: frontend/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          name: OpenJarvis-Windows-Voice-LowLatency-v1.0.8
+          path: |
+            frontend/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            backend-low-latency.patch
           if-no-files-found: error
