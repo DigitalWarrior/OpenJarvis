@@ -32,3 +32,50 @@ export function toSpeakableText(text: string): string {
     lines.length > 1 ? lines.map((l) => (/[.!?:;]$/.test(l) ? l : `${l}.`)) : lines;
   return sentences.join(' ').replace(/\s{2,}/g, ' ').trim();
 }
+
+
+/**
+ * Split cumulative streamed text into stable, complete speech segments.
+ * Keep offsets in the raw reply so rerenders cannot speak the same text twice.
+ * Mask reasoning and code before finding sentence boundaries; never pronounce
+ * an unfinished reasoning block, code fence, inline code or Markdown link.
+ */
+export function streamingSpeechChunks(
+  text: string, offset: number, final = false,
+): { chunks: string[]; offset: number } {
+  const rest = text.slice(offset);
+  let masked = rest;
+  let limit = rest.length;
+  // Preserve UTF-16 offsets when masking protected spans.
+  const hide = (pattern: RegExp) => {
+    masked = masked.replace(pattern, (m) => ' '.repeat(m.length));
+  };
+  hide(/<think>[\s\S]*?<\/think>/gi);
+  hide(/```[\s\S]*?```/g);
+  hide(/`[^`\n]*`/g);
+  hide(/\[[^\]\n]*\]\([^)\n]*\)/g);
+  hide(/https?:\/\/[^\s]+/g);
+  const incomplete = /<think(?:>|$)|```|`|\[/i.exec(masked);
+  if (incomplete) limit = incomplete.index;
+  const chunks: string[] = [];
+  let start = 0;
+  const boundary = /[.!?]+["'”’)\]]*(?=\s|$)/g;
+  for (const m of masked.slice(0, limit).matchAll(boundary)) {
+    const end = m.index! + m[0].length;
+    if (!final && end === rest.length) break;
+    const before = masked.slice(start, end);
+    if (/\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.$/i.test(before)
+        || /(?:^|\s)\d+\.$/.test(before)
+        || /(?:^|\s)[A-Za-z]\.$/.test(before)) continue;
+    const spoken = toSpeakableText(rest.slice(start, end));
+    if (spoken) chunks.push(spoken);
+    start = end;
+  }
+  if (final) {
+    // A malformed unfinished protected block is omitted, not spoken.
+    const spoken = toSpeakableText(rest.slice(start, limit));
+    if (spoken) chunks.push(spoken);
+    start = rest.length;
+  }
+  return { chunks, offset: offset + start };
+}
