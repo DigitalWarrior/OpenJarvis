@@ -44,6 +44,11 @@ export function streamingSpeechChunks(
   text: string, offset: number, final = false,
 ): { chunks: string[]; offset: number } {
   const rest = text.slice(offset);
+  const orphanClose = rest.search(/<\/think>/i);
+  if (orphanClose >= 0 && !/<think>/i.test(rest.slice(0, orphanClose))) {
+    const afterClose = orphanClose + '</think>'.length;
+    return streamingSpeechChunks(text, offset + afterClose, final);
+  }
   let masked = rest;
   let limit = rest.length;
   // Preserve UTF-16 offsets when masking protected spans.
@@ -55,7 +60,7 @@ export function streamingSpeechChunks(
   hide(/`[^`\n]*`/g);
   hide(/\[[^\]\n]*\]\([^)\n]*\)/g);
   hide(/https?:\/\/[^\s]+/g);
-  const incomplete = /<think(?:>|$)|```|`|\[/i.exec(masked);
+  const incomplete = /<think(?:>|$)|<\/?(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$|```|`|\[/i.exec(masked);
   if (incomplete) limit = incomplete.index;
   const chunks: string[] = [];
   let start = 0;
@@ -63,6 +68,7 @@ export function streamingSpeechChunks(
   for (const m of masked.slice(0, limit).matchAll(boundary)) {
     const end = m.index! + m[0].length;
     if (!final && end === rest.length) break;
+    if (end < rest.length && !/\s/.test(rest[end])) continue;
     const before = masked.slice(start, end);
     if (/\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.$/i.test(before)
         || /(?:^|\s)\d+\.$/.test(before)
