@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { toSpeakableText } from './message-text';
+import { toSpeakableText, streamingSpeechChunks } from './message-text';
 
 describe('toSpeakableText', () => {
   it('removes emphasis markers so they are not read aloud', () => {
@@ -27,5 +27,24 @@ describe('toSpeakableText', () => {
 
   it('keeps snake_case words intact', () => {
     expect(toSpeakableText('use file_read now')).toBe('use file_read now');
+  });
+});
+
+
+describe('streamingSpeechChunks', () => {
+  it('emits complete sentences only once and flushes the last fragment', () => {
+    const first = streamingSpeechChunks('Hello, sir. How can I', 0);
+    expect(first.chunks).toEqual(['Hello, sir.']);
+    const next = streamingSpeechChunks('Hello, sir. How can I help?', first.offset);
+    expect(next.chunks).toEqual([]);
+    const end = streamingSpeechChunks('Hello, sir. How can I help?', next.offset, true);
+    expect(end.chunks).toEqual(['How can I help?']);
+  });
+  it('does not read unfinished thinking blocks', () => {
+    expect(streamingSpeechChunks('<think>Private reasoning. More', 0).chunks).toEqual([]);
+    expect(streamingSpeechChunks('<think>Private reasoning.</think> Ready, sir. Next', 0).chunks).toEqual(['Ready, sir.']);
+  });
+  it('does not split abbreviations and keeps decimal numbers intact', () => {
+    expect(streamingSpeechChunks('Dr. Smith measured 3.5 volts. Next', 0).chunks).toEqual(['Dr. Smith measured 3.5 volts.']);
   });
 });
