@@ -10,10 +10,10 @@ const OLLAMA_PORT: u16 = 11434;
 const JARVIS_PORT: u16 = 8000;
 #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 const DESKTOP_UV_SYNC_COMMAND: &str =
-    "uv sync --extra desktop --extra inference-cloud --extra inference-google --group desktop-native --inexact";
+    "uv sync --extra desktop --extra voice --extra inference-cloud --extra inference-google --group desktop-native --inexact";
 #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
 const DESKTOP_UV_SYNC_COMMAND: &str =
-    "uv sync --python cpython-3.12-windows-x86_64-none --extra desktop --extra inference-cloud --extra inference-google --group desktop-native --inexact";
+    "uv sync --python cpython-3.12-windows-x86_64-none --extra desktop --extra voice --extra inference-cloud --extra inference-google --group desktop-native --inexact";
 
 /// Small, fast model used when startup needs a default Ollama tag.
 const STARTUP_MODEL: &str = "qwen3.5:4b";
@@ -996,7 +996,7 @@ async fn verify_openjarvis_rust_extension(
     uv_bin: &str,
 ) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new(uv_bin);
-    cmd.args(["run", "python", "-c", "import openjarvis_rust"])
+    cmd.args(["run", "--no-sync", "python", "-c", "import openjarvis_rust"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .current_dir(root);
@@ -1532,6 +1532,8 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             "--extra",
             "desktop",
             "--extra",
+            "voice",
+            "--extra",
             "inference-cloud",
             "--extra",
             "inference-google",
@@ -1540,11 +1542,8 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             "--group",
             "desktop-native",
             // Install what is missing while retaining unrelated packages.
-            // Optional features are opt-in installs on top of
-            // this set: spoken replies need `uv sync --inexact --extra voice`,
-            // and Kokoro downloads its spaCy English model at first use. An
-            // exact sync would uninstall both on every app launch, so voice
-            // output would silently disappear again after each restart.
+            // Include local voice dependencies on every desktop installation.
+            // Keep unrelated packages such as Kokoro's downloaded language model.
             "--inexact",
         ])
         .stdout(std::process::Stdio::null())
@@ -1589,6 +1588,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
     let mut cmd = tokio::process::Command::new(&uv_bin);
     let mut serve_argv: Vec<String> = vec![
         "run".into(),
+        "--no-sync".into(),
         "jarvis".into(),
         "serve".into(),
         "--port".into(),
@@ -1979,7 +1979,7 @@ async fn fetch_models(api_url: String) -> Result<serde_json::Value, String> {
 async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
     let uv_bin = resolve_bin("uv");
 
-    let mut cmd_args = vec!["run".to_string(), "jarvis".to_string()];
+    let mut cmd_args = vec!["run".to_string(), "--no-sync".to_string(), "jarvis".to_string()];
     cmd_args.extend(args.iter().cloned());
 
     let mut cmd = tokio::process::Command::new(&uv_bin);
