@@ -24,6 +24,9 @@ interface TtsStore {
   autoSpokenId: string | null;
   speak: (id: string, text: string) => Promise<void>;
   stop: () => void;
+  beginStream: (id: string) => void;
+  appendStream: (id: string, chunks: string[], finished?: boolean) => void;
+  warmUp: () => void;
   ensureHealth: () => Promise<void>;
   markAutoSpoken: (id: string) => void;
 }
@@ -35,6 +38,10 @@ let objectUrl: string | null = null;
 let controller: AbortController | null = null;
 let token = 0;
 let healthProbe: Promise<void> | null = null;
+let warmup: Promise<void> | null = null;
+let warmed = false;
+type SpeechStream = { id: string; mine: number; queue: string[]; finished: boolean; pumping: boolean; pending: Promise<Blob | null> | null };
+let stream: SpeechStream | null = null;
 
 /** Only a stream ending in the active conversation may trigger autoplay. */
 export function shouldAutoplayFinishedReply(
@@ -53,6 +60,15 @@ export function shouldAutoplayFinishedReply(
 }
 
 function teardown(): void {
+  stream = null;
+  releaseAudio();
+  if (controller) {
+    controller.abort();
+    controller = null;
+  }
+}
+
+function releaseAudio(): void {
   if (audio) {
     // Detach first: clearing src re-runs the media load algorithm, which fails
     // on an empty source and dispatches an `error` event. With the handler
@@ -67,10 +83,6 @@ function teardown(): void {
   if (objectUrl) {
     URL.revokeObjectURL(objectUrl);
     objectUrl = null;
-  }
-  if (controller) {
-    controller.abort();
-    controller = null;
   }
 }
 
@@ -97,6 +109,37 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
   },
 
   markAutoSpoken: (id: string) => set({ autoSpokenId: id }),
+
+  warmUp: () => {
+    if (warmed || warmup || get().state !== 'idle') return;
+    warmup = (async () => {
+      await get().ensureHealth();
+      if (get().available !== true || get().state !== 'idle') return;
+      // Discard this audio: only prime the backend's cached voice/model.
+      await synthesizeSpeech('Ready, sir.');
+      warmed = true;
+    })().catch(() => {}).finally(() => { warmup = null; });
+  },
+
+  beginStream: (id: string) => {
+    token += 1;
+    teardown();
+    controller = new AbortController();
+    stream = { id, mine: token, queue: [], finished: false, pumping: false, pending: null };
+    set({ state: 'idle', speakingId: null, error: null, errorId: null });
+  },
+
+  appendStream: (id: string, chunks: string[], finished = false) => {
+    const session = stream;
+    if (!session || session.id !== id || session.finished) return;
+    session.queue.push(...chunks.filter((chunk) => chunk.trim()));
+    session.finished = finished;
+    // If already playing, prefetch one next chunk, not the entire queue.
+    if (session.pumping && audio && !session.pending && session.queue.length) {
+      session.pending = prefetch(session);
+    }
+    void pumpStream(session);
+  },
 
   speak: async (id: string, text: string) => {
     const trimmed = toSpeakableText(text);
@@ -159,6 +202,8 @@ export function __resetTtsForTests(): void {
   teardown();
   token = 0;
   healthProbe = null;
+  warmup = null;
+  warmed = false;
   useTtsStore.setState({
     state: 'idle',
     speakingId: null,
@@ -167,4 +212,85 @@ export function __resetTtsForTests(): void {
     available: null,
     autoSpokenId: null,
   });
+}
+
+
+function isCurrent(session: SpeechStream): boolean {
+  return stream === session && token === session.mine;
+}
+
+// Resolve errors to null immediately so an ahead-of-playback request cannot
+// cause an unhandled rejection. The pump reports errors for the active reply.
+function prefetch(session: SpeechStream): Promise<Blob | null> {
+  const text = session.queue.shift();
+  if (!text || !controller) return Promise.resolve(null);
+  const signal = controller.signal;
+  return synthesizeSpeech(text, { signal }).catch(() => null);
+}
+
+async function pumpStream(session: SpeechStream): Promise<void> {
+  if (session.pumping || !isCurrent(session)) return;
+  session.pumping = true;
+  const set = useTtsStore.setState;
+  try {
+    await useTtsStore.getState().ensureHealth();
+    if (!isCurrent(session)) return;
+    if (useTtsStore.getState().available !== true) {
+      teardown();
+      set({ state: 'idle', speakingId: null });
+      return;
+    }
+    while (isCurrent(session)) {
+      if (!session.pending && !session.queue.length) {
+        if (session.finished) teardown();
+        set({ state: 'idle', speakingId: null });
+        return;
+      }
+      set({ state: 'loading', speakingId: session.id });
+      const pending = session.pending ?? prefetch(session);
+      session.pending = pending;
+      const blob = await pending;
+      if (!isCurrent(session)) return;
+      session.pending = null;
+      if (!blob) throw new Error('Speech synthesis failed');
+      releaseAudio();
+      const url = URL.createObjectURL(blob);
+      objectUrl = url;
+      const el = new Audio(url);
+      audio = el;
+      // A cancellation resolves the playback wait even if the media element
+      // never emits ended after being paused.
+      const signal = controller!.signal;
+      const ended = new Promise<boolean>((resolve) => {
+        const finish = (ok: boolean) => {
+          signal.removeEventListener('abort', abort);
+          resolve(ok);
+        };
+        const abort = () => finish(false);
+        signal.addEventListener('abort', abort, { once: true });
+        el.onended = () => finish(true);
+        el.onerror = () => finish(false);
+      });
+      // Start the next synthesis while this sentence is being played.
+      if (session.queue.length) session.pending = prefetch(session);
+      await el.play();
+      if (!isCurrent(session)) return;
+      set({ state: 'speaking', speakingId: session.id });
+      const ok = await ended;
+      if (!isCurrent(session)) return;
+      if (!ok) throw new Error('Playback failed');
+      releaseAudio();
+    }
+  } catch (err) {
+    if (!isCurrent(session)) return;
+    teardown();
+    set({ state: 'idle', speakingId: null,
+      error: err instanceof Error ? err.message : 'Speech synthesis failed',
+      errorId: session.id });
+  } finally {
+    session.pumping = false;
+    if (isCurrent(session) && (session.pending || session.queue.length || session.finished)) {
+      void pumpStream(session);
+    }
+  }
 }
