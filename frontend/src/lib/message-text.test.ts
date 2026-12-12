@@ -48,3 +48,18 @@ describe('streamingSpeechChunks', () => {
     expect(streamingSpeechChunks('Dr. Smith measured 3.5 volts. Next', 0).chunks).toEqual(['Dr. Smith measured 3.5 volts.']);
   });
 });
+
+describe('short opening speech segment', () => {
+  it('speaks a complete opening clause early without losing or repeating text', () => {
+    const clause = 'Christmas is celebrated in many countries around the world,';
+    const first = streamingSpeechChunks(clause + ' and', 0, false, true);
+    expect(first.chunks).toEqual([clause]);
+    const last = streamingSpeechChunks(clause + ' and traditions vary.', first.offset, true);
+    expect(last.chunks).toEqual(['and traditions vary.']);
+  });
+
+  it('does not speak a comma inside a protected block', () => {
+    const text = '<think>Hidden reasoning that must not be spoken, even if long';
+    expect(streamingSpeechChunks(text, 0, false, true).chunks).toEqual([]);
+  });
+});
