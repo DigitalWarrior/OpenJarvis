@@ -142,8 +142,6 @@ fn boot_plan(cfg: &InferenceConfig, ram_gb: f64) -> BootPlan {
                     "ollama".into(),
                     "--model".into(),
                     model,
-                    "--agent".into(),
-                    "orchestrator".into(),
                 ],
             }
         }
@@ -173,8 +171,6 @@ fn boot_plan(cfg: &InferenceConfig, ram_gb: f64) -> BootPlan {
                     engine,
                     "--model".into(),
                     model,
-                    "--agent".into(),
-                    "orchestrator".into(),
                 ],
             }
         }
@@ -3925,10 +3921,7 @@ mod tests {
             .serve_args
             .windows(2)
             .any(|w| w == ["--model", "qwen3.5:4b"]));
-        assert!(plan
-            .serve_args
-            .windows(2)
-            .any(|w| w == ["--agent", "orchestrator"]));
+        assert!(!plan.serve_args.iter().any(|arg| arg == "--agent"));
     }
 
     #[test]
@@ -3966,10 +3959,7 @@ mod tests {
             .serve_args
             .windows(2)
             .any(|w| w == ["--model", "qwen2.5-7b"]));
-        assert!(plan
-            .serve_args
-            .windows(2)
-            .any(|w| w == ["--agent", "orchestrator"]));
+        assert!(!plan.serve_args.iter().any(|arg| arg == "--agent"));
     }
 
     #[test]
