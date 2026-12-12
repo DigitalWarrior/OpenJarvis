@@ -41,13 +41,13 @@ export function toSpeakableText(text: string): string {
  * an unfinished reasoning block, code fence, inline code or Markdown link.
  */
 export function streamingSpeechChunks(
-  text: string, offset: number, final = false,
+  text: string, offset: number, final = false, earlyFirst = false,
 ): { chunks: string[]; offset: number } {
   const rest = text.slice(offset);
   const orphanClose = rest.search(/<\/think>/i);
   if (orphanClose >= 0 && !/<think>/i.test(rest.slice(0, orphanClose))) {
     const afterClose = orphanClose + '</think>'.length;
-    return streamingSpeechChunks(text, offset + afterClose, final);
+    return streamingSpeechChunks(text, offset + afterClose, final, earlyFirst);
   }
   let masked = rest;
   let limit = rest.length;
@@ -76,6 +76,21 @@ export function streamingSpeechChunks(
     const spoken = toSpeakableText(rest.slice(start, end));
     if (spoken) chunks.push(spoken);
     start = end;
+  }
+  // For the first utterance only, prefer a natural clause break before a
+  // long sentence completes. Never cut inside a word or protected span.
+  if (earlyFirst && offset === 0 && start === 0 && !final) {
+    const safe = masked.slice(0, limit);
+    for (const m of safe.matchAll(/[,;:]\s+/g)) {
+      const end = m.index! + 1;
+      if (end < 45 || end > 120 || !/\s/.test(rest[end])) continue;
+      const spoken = toSpeakableText(rest.slice(0, end));
+      if (spoken.length >= 40) {
+        chunks.push(spoken);
+        start = end;
+        break;
+      }
+    }
   }
   if (final) {
     // A malformed unfinished protected block is omitted, not spoken.
