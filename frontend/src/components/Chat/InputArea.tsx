@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
 import { streamChat, streamResearch } from '../../lib/sse';
 import { fetchSavings } from '../../lib/api';
+import { useTtsStore } from '../../lib/tts';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
 import {
@@ -118,6 +119,7 @@ export function InputArea() {
   useEffect(() => {
     if (prevModelRef.current !== selectedModel && streamState.isStreaming) {
       abortRef.current?.abort();
+      useTtsStore.getState().stop();
       if (timerRef.current) {
         clearInterval(timerRef.current);
         timerRef.current = null;
@@ -152,6 +154,7 @@ export function InputArea() {
         // Error is captured in useSpeech
       }
     } else {
+      useTtsStore.getState().stop();
       await startRecording();
     }
   }, [speechState, startRecording, stopRecording]);
@@ -165,6 +168,7 @@ export function InputArea() {
 
   const stopStreaming = useCallback(() => {
     abortRef.current?.abort();
+    useTtsStore.getState().stop();
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
