@@ -6,7 +6,7 @@ vi.mock('./api', () => ({
 }));
 
 import { synthesizeSpeech, fetchTtsHealth } from './api';
-import { useTtsStore, __resetTtsForTests, shouldAutoplayFinishedReply } from './tts';
+import { useTtsStore, __resetTtsForTests, shouldAutoplayFinishedReply, createSpeechFeeder } from './tts';
 
 const synth = vi.mocked(synthesizeSpeech);
 const health = vi.mocked(fetchTtsHealth);
@@ -284,5 +284,43 @@ describe('streaming speech queue', () => {
     expect(FakeAudio.instances[0].paused).toBe(true);
     expect(synth).toHaveBeenCalledTimes(1);
     expect(useTtsStore.getState().state).toBe('idle');
+  });
+});
+
+describe('direct token-to-voice feeder', () => {
+  it('submits first speech immediately without waiting for health or full text', async () => {
+    const blockedHealth = deferred<{ available: boolean }>();
+    health.mockReturnValue(blockedHealth.promise);
+    void useTtsStore.getState().ensureHealth();
+    const firstAudio = deferred<Blob>();
+    synth.mockReturnValueOnce(firstAudio.promise);
+    synth.mockResolvedValue(new Blob(['wav']));
+    const events: string[] = [];
+    const feeder = createSpeechFeeder('direct', (event) => events.push(event));
+    feeder.push('First sentence. Second');
+    expect(synth.mock.calls.map(([text]) => text)).toEqual(['First sentence.']);
+    expect(events).toEqual([
+      'First speech segment ready (15 chars)',
+      'First TTS request submitted',
+    ]);
+    firstAudio.resolve(new Blob(['wav']));
+    await vi.waitFor(() => expect(FakeAudio.instances).toHaveLength(1));
+    expect(events).toContain('First audio received');
+    expect(events).toContain('First audio playback started');
+    feeder.push('First sentence. Second sentence.', true);
+    expect(synth.mock.calls.map(([text]) => text)).toEqual(['First sentence.', 'Second sentence.']);
+    FakeAudio.instances[0].onended?.();
+    await vi.waitFor(() => expect(FakeAudio.instances).toHaveLength(2));
+    FakeAudio.instances[1].onended?.();
+    blockedHealth.resolve({ available: true });
+    await vi.waitFor(() => expect(useTtsStore.getState().state).toBe('idle'));
+  });
+
+  it('ignores late tokens after a session has been cancelled', () => {
+    synth.mockResolvedValue(new Blob(['wav']));
+    const feeder = createSpeechFeeder('cancelled');
+    useTtsStore.getState().stop();
+    feeder.push('Never speak this sentence. More', true);
+    expect(synth).not.toHaveBeenCalled();
   });
 });
