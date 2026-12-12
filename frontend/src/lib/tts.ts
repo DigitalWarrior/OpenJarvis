@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { synthesizeSpeech, fetchTtsHealth } from './api';
-import { toSpeakableText } from './message-text';
+import { toSpeakableText, streamingSpeechChunks } from './message-text';
 
 export type TtsState = 'idle' | 'loading' | 'speaking';
 
@@ -24,7 +24,7 @@ interface TtsStore {
   autoSpokenId: string | null;
   speak: (id: string, text: string) => Promise<void>;
   stop: () => void;
-  beginStream: (id: string) => void;
+  beginStream: (id: string, timing?: VoiceTiming) => void;
   appendStream: (id: string, chunks: string[], finished?: boolean) => void;
   warmUp: () => void;
   ensureHealth: () => Promise<void>;
@@ -40,7 +40,32 @@ let token = 0;
 let healthProbe: Promise<void> | null = null;
 let warmup: Promise<void> | null = null;
 let warmed = false;
-type SpeechStream = { id: string; mine: number; queue: string[]; finished: boolean; pumping: boolean; pending: Promise<Blob | null> | null };
+export type VoiceTiming = (event: string) => void;
+type SpeechStream = { id: string; mine: number; queue: string[]; finished: boolean; pumping: boolean; pending: Promise<Blob | null> | null; timing?: VoiceTiming; submitted: number; played: number };
+
+/** Request-local text feeder; never depends on React rendering or effects. */
+export function createSpeechFeeder(id: string, timing?: VoiceTiming) {
+  let offset = 0;
+  let finished = false;
+  let started = false;
+  useTtsStore.getState().beginStream(id, timing);
+  return {
+    push(text: string, final = false) {
+      if (finished) return;
+      const next = streamingSpeechChunks(text, offset, final, !started);
+      offset = next.offset;
+      if (next.chunks.length && !started) {
+        started = true;
+        timing?.(`First speech segment ready (${next.chunks[0].length} chars)`);
+      }
+      if (final) {
+        finished = true;
+        useTtsStore.getState().markAutoSpoken(id);
+      }
+      if (next.chunks.length || final) useTtsStore.getState().appendStream(id, next.chunks, final);
+    },
+  };
+}
 let stream: SpeechStream | null = null;
 
 /** Only a stream ending in the active conversation may trigger autoplay. */
@@ -111,21 +136,21 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
   markAutoSpoken: (id: string) => set({ autoSpokenId: id }),
 
   warmUp: () => {
-    if (warmed || warmup || get().state !== 'idle') return;
+    if (warmed || warmup || stream || get().state !== 'idle') return;
     warmup = (async () => {
       await get().ensureHealth();
-      if (get().available !== true || get().state !== 'idle') return;
+      if (get().available !== true || stream || get().state !== 'idle') return;
       // Discard this audio: only prime the backend's cached voice/model.
       await synthesizeSpeech('Ready, sir.');
       warmed = true;
     })().catch(() => {}).finally(() => { warmup = null; });
   },
 
-  beginStream: (id: string) => {
+  beginStream: (id: string, timing?: VoiceTiming) => {
     token += 1;
     teardown();
     controller = new AbortController();
-    stream = { id, mine: token, queue: [], finished: false, pumping: false, pending: null };
+    stream = { id, mine: token, queue: [], finished: false, pumping: false, pending: null, timing, submitted: 0, played: 0 };
     set({ state: 'idle', speakingId: null, error: null, errorId: null });
   },
 
@@ -225,7 +250,15 @@ function prefetch(session: SpeechStream): Promise<Blob | null> {
   const text = session.queue.shift();
   if (!text || !controller) return Promise.resolve(null);
   const signal = controller.signal;
-  return synthesizeSpeech(text, { signal }).catch(() => null);
+  const number = ++session.submitted;
+  if (number === 1) session.timing?.('First TTS request submitted');
+  return synthesizeSpeech(text, { signal }).then((blob) => {
+    if (isCurrent(session) && number === 1) session.timing?.('First audio received');
+    return blob;
+  }).catch((err: unknown) => {
+    if (isCurrent(session)) session.timing?.(`TTS failed: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  });
 }
 
 async function pumpStream(session: SpeechStream): Promise<void> {
@@ -233,13 +266,8 @@ async function pumpStream(session: SpeechStream): Promise<void> {
   session.pumping = true;
   const set = useTtsStore.setState;
   try {
-    await useTtsStore.getState().ensureHealth();
-    if (!isCurrent(session)) return;
-    if (useTtsStore.getState().available !== true) {
-      teardown();
-      set({ state: 'idle', speakingId: null });
-      return;
-    }
+    // Synthesis itself resolves the backend. Do not put a separate health
+    // request on the critical path (it can be queued behind model loading).
     while (isCurrent(session)) {
       if (!session.pending && !session.queue.length) {
         if (session.finished) teardown();
@@ -253,6 +281,7 @@ async function pumpStream(session: SpeechStream): Promise<void> {
       if (!isCurrent(session)) return;
       session.pending = null;
       if (!blob) throw new Error('Speech synthesis failed');
+      set({ available: true });
       releaseAudio();
       const url = URL.createObjectURL(blob);
       objectUrl = url;
@@ -273,8 +302,11 @@ async function pumpStream(session: SpeechStream): Promise<void> {
       });
       // Start the next synthesis while this sentence is being played.
       if (session.queue.length) session.pending = prefetch(session);
+      const number = ++session.played;
+      if (number === 1) session.timing?.('First audio play requested');
       await el.play();
       if (!isCurrent(session)) return;
+      if (number === 1) session.timing?.('First audio playback started');
       set({ state: 'speaking', speakingId: session.id });
       const ok = await ended;
       if (!isCurrent(session)) return;
