@@ -5,7 +5,6 @@ import { InputArea } from './InputArea';
 import { StreamingDots } from './StreamingDots';
 import { useAppStore } from '../../lib/store';
 import { useTtsStore } from '../../lib/tts';
-import { streamingSpeechChunks } from '../../lib/message-text';
 import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X } from 'lucide-react';
 import { listConnectors } from '../../lib/connectors-api';
 
@@ -30,55 +29,26 @@ export function ChatArea() {
   const isCurrentChatStreaming = streamState.isStreaming && streamState.conversationId === activeId;
 
   const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
-  const voiceAutoplay = useAppStore((s) => s.settings.voiceAutoplay);
-  const speechRef = useRef<{ id: string; conversation: string; offset: number; finished?: boolean } | null>(null);
+  const backendReady = useAppStore((s) => s.serverInfo !== null);
 
   useEffect(() => {
-    if (voiceOutputEnabled) useTtsStore.getState().warmUp();
-  }, [voiceOutputEnabled]);
+    if (voiceOutputEnabled && backendReady) useTtsStore.getState().warmUp();
+  }, [voiceOutputEnabled, backendReady]);
 
+  // Cancel synchronously when the conversation changes, before a new
+  // request can create its speech session. No rendering-dependent feeding.
   useEffect(() => {
-    const tts = useTtsStore.getState();
-    const last = messages[messages.length - 1];
-    let session = speechRef.current;
-    if (!voiceOutputEnabled || !voiceAutoplay || (session && session.conversation !== activeId)) {
-      if (session) tts.stop();
-      speechRef.current = null;
-      return;
-    }
-
-    if (isCurrentChatStreaming && activeId && last?.role === 'assistant') {
-      if (!session || session.id !== last.id) {
-        session = { id: last.id, conversation: activeId, offset: 0 };
-        speechRef.current = session;
-        tts.beginStream(last.id);
+    const unsubscribe = useAppStore.subscribe((state, previous) => {
+      if (state.activeId !== previous.activeId
+          || (previous.settings.voiceOutputEnabled && !state.settings.voiceOutputEnabled)
+          || (previous.settings.voiceAutoplay && !state.settings.voiceAutoplay)) {
+        useTtsStore.getState().stop();
       }
-      // Research answers can revise text and citations; wait for their final form.
-      if (last.isResearch) return;
-      const next = streamingSpeechChunks(streamState.content, session.offset);
-      session.offset = next.offset;
-      if (next.chunks.length) tts.appendStream(session.id, next.chunks);
-      return;
-    }
-
-    if (session && !session.finished && !streamState.isStreaming) {
-      session.finished = true;
-      if (last?.id !== session.id || last.role !== 'assistant') {
-        speechRef.current = null;
-        tts.stop();
-        return;
-      }
-      const next = streamingSpeechChunks(last.content, session.offset, true);
-      tts.markAutoSpoken(last.id);
-      tts.appendStream(last.id, next.chunks, true);
-    }
-  }, [activeId, messages, streamState.content, streamState.isStreaming,
-      isCurrentChatStreaming, voiceOutputEnabled, voiceAutoplay]);
-
-  // Never keep playing a reply after leaving the chat view.
-  useEffect(() => () => {
-    speechRef.current = null;
-    useTtsStore.getState().stop();
+    });
+    return () => {
+      unsubscribe();
+      useTtsStore.getState().stop();
+    };
   }, []);
   const currentStreamContent = isCurrentChatStreaming ? streamState.content : '';
 
