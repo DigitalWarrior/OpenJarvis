@@ -1,63 +1,16 @@
-name: OpenJarvis Windows Voice Build
-
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  build-windows:
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-
-      - name: Setup npm
-        run: npm install --global npm@11.19.0
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci
-
       - name: Download Ollama
-        shell: bash
-        run: |
-          cd frontend/src-tauri/scripts
-          bash download-ollama.sh x86_64-pc-windows-msvc
-
-      - name: Configure Windows installer
         shell: pwsh
         run: |
-          $config = @{
-            version = "1.0.6"
-            bundle = @{
-              targets = @("nsis")
-              createUpdaterArtifacts = $false
-              externalBin = @("binaries/ollama")
-            }
-          }
-          $config | ConvertTo-Json -Depth 10 |
-            Set-Content frontend/src-tauri/tauri.custom.conf.json
-
-      - name: Compile Windows executable
-        working-directory: frontend
-        run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.custom.conf.json
-
-      - name: Upload Windows installer
-        uses: actions/upload-artifact@v7
-        with:
-          name: OpenJarvis-Windows-Voice
-          path: frontend/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-          if-no-files-found: error
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'ollama.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'ollama-extracted'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'frontend/src-tauri/binaries'
+          curl.exe --fail --location --retry 3 "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip" --output "$zip"
+          if ($LASTEXITCODE -ne 0) { throw "Ollama download failed" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+          $exe = Get-ChildItem -Path $extract -Filter ollama.exe -File -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "Ollama executable not found" }
+          New-Item -ItemType Directory -Path $bin -Force | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $bin 'ollama-x86_64-pc-windows-msvc.exe') -Force
+          Remove-Item -LiteralPath $zip -Force
+          Remove-Item -LiteralPath $extract -Recurse -Force
