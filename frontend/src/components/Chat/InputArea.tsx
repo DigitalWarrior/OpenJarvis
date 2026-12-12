@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
 import { streamChat, streamResearch } from '../../lib/sse';
 import { fetchSavings } from '../../lib/api';
-import { useTtsStore } from '../../lib/tts';
+import { createSpeechFeeder, useTtsStore } from '../../lib/tts';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
 import {
@@ -225,6 +225,22 @@ export function InputArea() {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const voiceTiming = (event: string) => {
+      useAppStore.getState().addLogEntry({
+        timestamp: Date.now(),
+        level: 'info',
+        category: 'chat',
+        message: `Voice +${((Date.now() - startTime) / 1000).toFixed(3)}s: ${event}`,
+      });
+    };
+    const canAutoplay = () => {
+      const state = useAppStore.getState();
+      return state.activeId === convId && state.settings.voiceOutputEnabled
+        && state.settings.voiceAutoplay && !controller.signal.aborted;
+    };
+    const speech = canAutoplay() ? createSpeechFeeder(assistantMsg.id, voiceTiming) : null;
+    let speechFailed = false;
+
     let accumulatedContent = '';
     let usage: TokenUsage | undefined;
     let complexity: { score: number; tier: string; suggested_max_tokens: number } | undefined;
@@ -441,8 +457,12 @@ export function InputArea() {
             audioMeta = audioFromCompletionChunk(data) ?? audioMeta;
             routedEngine = engineFromCompletionChunk(data) ?? routedEngine;
             if (delta?.content) {
-              if (!ttftMs) ttftMs = Date.now() - startTime;
+              if (!ttftMs) {
+                ttftMs = Date.now() - startTime;
+                if (speech) voiceTiming('First text token');
+              }
               accumulatedContent += delta.content;
+              if (speech && canAutoplay()) speech.push(accumulatedContent);
               setStreamState({ content: accumulatedContent, phase: '' });
 
               const now = Date.now();
@@ -461,6 +481,8 @@ export function InputArea() {
       }
       }
     } catch (err: any) {
+      speechFailed = true;
+      if (speech && useAppStore.getState().activeId === convId) useTtsStore.getState().stop();
       if (err.name === 'AbortError') {
         // User cancelled or model switch — keep whatever was accumulated
         if (!accumulatedContent) accumulatedContent = '(Generation stopped)';
@@ -479,6 +501,11 @@ export function InputArea() {
     } finally {
       if (!accumulatedContent) {
         accumulatedContent = 'No response was generated. Please try again.';
+      }
+      if (speech && !speechFailed && canAutoplay()) {
+        voiceTiming('Full text response complete');
+        // Research can revise its text, so only speak its completed response.
+        speech.push(accumulatedContent, true);
       }
       const totalMs = Date.now() - startTime;
       const appState = useAppStore.getState();
