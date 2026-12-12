@@ -696,6 +696,8 @@ def _handle_agent(
     *,
     trace_store=None,
     bus=None,
+    stream_generate=None,
+    stream_cancelled=None,
 ) -> ChatCompletionResponse:
     """Run through agent.
 
@@ -722,7 +724,12 @@ def _handle_agent(
     # Locked for the full override-run-restore cycle (#759): only the
     # override/restore lines racing wouldn't be enough, since agent.run()
     # itself reads self._model throughout the call.
+    run_kwargs = {}
+    if stream_generate is not None:
+        run_kwargs = {"_stream_generate": stream_generate, "_stream_cancelled": stream_cancelled}
     with _get_agent_model_lock(agent):
+        if stream_cancelled is not None and stream_cancelled():
+            raise RuntimeError("Chat stream cancelled")
         original_model = agent._model
         if model:
             agent._model = model
@@ -731,9 +738,9 @@ def _handle_agent(
                 from openjarvis.traces.collector import TraceCollector
 
                 collector = TraceCollector(agent, store=trace_store, bus=bus)
-                result = collector.run(input_text, context=ctx)
+                result = collector.run(input_text, context=ctx, **run_kwargs)
             else:
-                result = agent.run(input_text, context=ctx)
+                result = agent.run(input_text, context=ctx, **run_kwargs)
         finally:
             agent._model = original_model
 
@@ -769,6 +776,174 @@ def _handle_agent(
         usage=usage,
         complexity=complexity_info,
     )
+
+
+def _can_stream_orchestrator(agent, model: str) -> bool:
+    """Enable native rich streaming only for the known Ollama function-call path."""
+    from openjarvis.agents.orchestrator import OrchestratorAgent
+
+    return (
+        type(agent) is OrchestratorAgent
+        and agent._mode == "function_calling"
+        and _engine_key_for_model(agent._engine, model) == "ollama"
+    )
+
+
+class _VisibleStream:
+    """Suppress explicit reasoning tags, including tags split across chunks."""
+
+    def __init__(self):
+        self.pending = ""
+        self.hidden = False
+
+    def feed(self, text: str, *, final: bool = False) -> str:
+        self.pending += text
+        parts = []
+        while self.pending:
+            tag = "</think>" if self.hidden else "<think>"
+            lower = self.pending.lower()
+            index = lower.find(tag)
+            if index >= 0:
+                if not self.hidden:
+                    parts.append(self.pending[:index])
+                self.pending = self.pending[index + len(tag):]
+                self.hidden = not self.hidden
+                continue
+            keep = 0
+            for n in range(1, min(len(tag), len(lower) + 1)):
+                if lower.endswith(tag[:n]):
+                    keep = n
+            if not self.hidden:
+                parts.append(self.pending[:-keep] if keep else self.pending)
+            self.pending = self.pending[-keep:] if keep and not final else ""
+            break
+        return "".join(parts)
+
+
+async def _stream_orchestrator_turn(agent, messages, kwargs, publish, cancelled):
+    """Use the wrapped engine and return the generate() result shape.
+
+    Native Ollama calls arrive as complete tool-call objects. Keep every call
+    separate even when Ollama reuses a fragment index on subsequent chunks.
+    The original orchestrator owns all tool execution decisions.
+    """
+    import json
+
+    parts = []
+    calls = []
+    usage = {}
+    finish = "stop"
+    visible = _VisibleStream()
+    async for chunk in agent._engine.stream_full(
+        messages,
+        model=agent._model,
+        temperature=agent._temperature,
+        max_tokens=agent._max_tokens,
+        **{**agent._engine_options, **kwargs, "think": False},
+    ):
+        if cancelled():
+            raise RuntimeError("Chat stream cancelled")
+        if chunk.content:
+            parts.append(chunk.content)
+            text = visible.feed(chunk.content)
+            if text:
+                publish(text)
+        for fragment in chunk.tool_calls or []:
+            fn = fragment.get("function", {})
+            arguments = fn.get("arguments", "{}")
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments)
+            calls.append({
+                "id": f"call_{uuid.uuid4().hex}",
+                "name": fn.get("name", ""),
+                "arguments": arguments,
+            })
+        if chunk.usage is not None:
+            usage = chunk.usage
+        if chunk.finish_reason:
+            finish = chunk.finish_reason
+    tail = visible.feed("", final=True)
+    if tail:
+        publish(tail)
+    return {
+        "content": "".join(parts),
+        "tool_calls": calls,
+        "usage": usage,
+        "finish_reason": "tool_calls" if calls else finish,
+    }
+
+
+async def _stream_orchestrator_response(
+    agent, model, req, complexity_info, trace_store, bus
+):
+    """Bridge the locked synchronous agent loop to the async engine.
+
+    The worker retains the existing model lock, governance, taint tracking,
+    tool executor and trace collector. The async engine stays on the server
+    event loop with its pooled HTTP client.
+    """
+    import concurrent.futures
+
+    loop = asyncio.get_running_loop()
+    queue = asyncio.Queue()
+    cancelled = threading.Event()
+
+    def publish(text):
+        if not cancelled.is_set():
+            queue.put_nowait(("text", text))
+
+    def generate(messages, **kwargs):
+        if cancelled.is_set():
+            raise RuntimeError("Chat stream cancelled")
+        future = asyncio.run_coroutine_threadsafe(
+            _stream_orchestrator_turn(
+                agent, messages, kwargs, publish, cancelled.is_set
+            ),
+            loop,
+        )
+        try:
+            while True:
+                if cancelled.is_set():
+                    future.cancel()
+                    raise RuntimeError("Chat stream cancelled")
+                try:
+                    result = future.result(timeout=0.1)
+                    break
+                except concurrent.futures.TimeoutError:
+                    if future.done():
+                        raise
+            if result.get("tool_calls") and result.get("content"):
+                loop.call_soon_threadsafe(publish, "\n\n")
+            return result
+        finally:
+            if not future.done():
+                future.cancel()
+
+    def worker():
+        try:
+            response = _handle_agent(
+                agent, model, req, complexity_info,
+                trace_store=trace_store, bus=bus,
+                stream_generate=generate, stream_cancelled=cancelled.is_set,
+            )
+            loop.call_soon_threadsafe(queue.put_nowait, ("response", response))
+        except Exception as exc:
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+
+    task = asyncio.create_task(asyncio.to_thread(worker))
+    try:
+        while True:
+            kind, item = await queue.get()
+            if kind == "error":
+                raise item
+            yield kind, item
+            if kind == "response":
+                break
+    finally:
+        cancelled.set()
+        # A tool already running retains the existing cancellation semantics.
+        if task.done():
+            task.result()
 
 
 async def _handle_agent_stream(
@@ -807,16 +982,32 @@ async def _handle_agent_stream(
         )
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
+        streamed_text = ""
         try:
-            response = await asyncio.to_thread(
-                _handle_agent,
-                agent,
-                model,
-                req,
-                complexity_info,
-                trace_store=trace_store,
-                bus=bus,
-            )
+            if _can_stream_orchestrator(agent, model):
+                async for kind, item in _stream_orchestrator_response(
+                    agent, model, req, complexity_info, trace_store, bus
+                ):
+                    if kind == "text":
+                        streamed_text += item
+                        chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[StreamChoice(delta=DeltaMessage(content=item))],
+                        )
+                        yield f"data: {chunk.model_dump_json()}\n\n"
+                    else:
+                        response = item
+            else:
+                response = await asyncio.to_thread(
+                    _handle_agent,
+                    agent,
+                    model,
+                    req,
+                    complexity_info,
+                    trace_store=trace_store,
+                    bus=bus,
+                )
         except Exception as exc:
             logging.getLogger("openjarvis.server").error(
                 "Agent stream error: %s",
@@ -840,13 +1031,27 @@ async def _handle_agent_stream(
             return
 
         content = _response_content(response)
-        if content:
+        # The synchronous agent may append a continuation at the token limit.
+        # Emit only text not already streamed. For tool turns, the streamed
+        # user-facing preamble is retained, just as in managed-agent streaming.
+        remaining = content
+        if streamed_text:
+            visible = streamed_text.strip()
+            if content.startswith(visible):
+                remaining = content[len(visible):]
+            elif visible.endswith(content.strip()):
+                remaining = ""
+            else:
+                last_turn = visible.rsplit("\n\n", 1)[-1]
+                remaining = content[len(last_turn):] if content.startswith(last_turn) else ""
+        if remaining:
             content_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
-                choices=[StreamChoice(delta=DeltaMessage(content=content))],
+                choices=[StreamChoice(delta=DeltaMessage(content=remaining))],
             )
             yield f"data: {content_chunk.model_dump_json()}\n\n"
+        content = (streamed_text + remaining).strip() if streamed_text else content
 
         import json as _json
 
