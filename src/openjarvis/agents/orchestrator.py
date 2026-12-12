@@ -446,7 +446,10 @@ class OrchestratorAgent(ToolUsingAgent):
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
 
-            result = self._generate(messages, **gen_kwargs)
+            # The HTTP streaming adapter can supply a request-local generator.
+            # Keep the same tool loop, executor, governance and trace collector.
+            generate = kwargs.get("_stream_generate") or self._generate
+            result = generate(messages, **gen_kwargs)
 
             # Accumulate token usage
             usage = result.get("usage", {})
@@ -471,6 +474,9 @@ class OrchestratorAgent(ToolUsingAgent):
                         "total_tokens": total_prompt_tokens + total_completion_tokens,
                     },
                 )
+
+            if kwargs.get("_stream_cancelled") and kwargs["_stream_cancelled"]():
+                raise RuntimeError("Chat stream cancelled")
 
             # Build ToolCall objects from raw dicts
             tool_calls = [
