@@ -435,7 +435,10 @@ class OrchestratorAgent(ToolUsingAgent):
         total_prompt_tokens = 0
         total_completion_tokens = 0
 
+        cancelled = kwargs.get("_stream_cancelled") or (lambda: False)
         for _turn in range(self._max_turns):
+            if cancelled():
+                raise RuntimeError("Chat stream cancelled")
             turns += 1
 
             if self._loop_guard:
@@ -475,7 +478,7 @@ class OrchestratorAgent(ToolUsingAgent):
                     },
                 )
 
-            if kwargs.get("_stream_cancelled") and kwargs["_stream_cancelled"]():
+            if cancelled():
                 raise RuntimeError("Chat stream cancelled")
 
             # Build ToolCall objects from raw dicts
@@ -512,6 +515,8 @@ class OrchestratorAgent(ToolUsingAgent):
                         results_map[id(tc)] = (tc, denial)
 
                 def _exec_tool(tc: ToolCall) -> tuple:
+                    if cancelled():
+                        raise RuntimeError("Chat stream cancelled")
                     if self._loop_guard:
                         verdict = self._loop_guard.check_call(
                             tc.name,
@@ -551,6 +556,8 @@ class OrchestratorAgent(ToolUsingAgent):
             else:
                 # Sequential execution
                 for tc in tool_calls:
+                    if cancelled():
+                        raise RuntimeError("Chat stream cancelled")
                     # Governance hook check before execution
                     denial = self._check_tool_allowed(tc)
                     if denial is not None:
