@@ -252,3 +252,37 @@ describe('autoplay gating', () => {
     ).toBe(false);
   });
 });
+
+
+describe('streaming speech queue', () => {
+  it('prefetches the next sentence and plays in order without overlap', async () => {
+    health.mockResolvedValue({ available: true });
+    synth.mockResolvedValue(new Blob(['wav']));
+    const store = useTtsStore.getState();
+    store.beginStream('stream-1');
+    store.appendStream('stream-1', ['First sentence.', 'Second sentence.'], true);
+    await vi.waitFor(() => expect(FakeAudio.instances).toHaveLength(1));
+    expect(synth).toHaveBeenCalledTimes(2);
+    expect(FakeAudio.instances[0].playCalls).toBe(1);
+    FakeAudio.instances[0].onended?.();
+    await vi.waitFor(() => expect(FakeAudio.instances).toHaveLength(2));
+    expect(FakeAudio.instances[0].paused).toBe(true);
+    FakeAudio.instances[1].onended?.();
+    await vi.waitFor(() => expect(useTtsStore.getState().state).toBe('idle'));
+    expect(synth.mock.calls.map(([text]) => text)).toEqual(['First sentence.', 'Second sentence.']);
+  });
+
+  it('stops the queue and ignores late segments after cancellation', async () => {
+    health.mockResolvedValue({ available: true });
+    synth.mockResolvedValue(new Blob(['wav']));
+    const store = useTtsStore.getState();
+    store.beginStream('stream-1');
+    store.appendStream('stream-1', ['First sentence.']);
+    await vi.waitFor(() => expect(FakeAudio.instances).toHaveLength(1));
+    store.stop();
+    store.appendStream('stream-1', ['Never play this.'], true);
+    expect(FakeAudio.instances[0].paused).toBe(true);
+    expect(synth).toHaveBeenCalledTimes(1);
+    expect(useTtsStore.getState().state).toBe('idle');
+  });
+});
