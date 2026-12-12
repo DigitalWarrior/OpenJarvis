@@ -839,7 +839,7 @@ async def _stream_orchestrator_turn(agent, messages, kwargs, publish, cancelled)
         model=agent._model,
         temperature=agent._temperature,
         max_tokens=agent._max_tokens,
-        **{**agent._engine_options, **kwargs, "think": False},
+        **{**{k: v for k, v in agent._engine_options.items() if k in {"num_ctx", "num_gpu"}}, **kwargs, "think": False},
     ):
         if cancelled():
             raise RuntimeError("Chat stream cancelled")
@@ -912,8 +912,8 @@ async def _stream_orchestrator_response(
                 except concurrent.futures.TimeoutError:
                     if future.done():
                         raise
-            if result.get("tool_calls") and result.get("content"):
-                loop.call_soon_threadsafe(publish, "\n\n")
+            if result.get("tool_calls"):
+                loop.call_soon_threadsafe(queue.put_nowait, ("turn_end", None))
             return result
         finally:
             if not future.done():
@@ -983,6 +983,7 @@ async def _handle_agent_stream(
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
         streamed_text = ""
+        turn_text = ""
         try:
             if _can_stream_orchestrator(agent, model):
                 async for kind, item in _stream_orchestrator_response(
@@ -990,12 +991,22 @@ async def _handle_agent_stream(
                 ):
                     if kind == "text":
                         streamed_text += item
+                        turn_text += item
                         chunk = ChatCompletionChunk(
                             id=chunk_id,
                             model=model,
                             choices=[StreamChoice(delta=DeltaMessage(content=item))],
                         )
                         yield f"data: {chunk.model_dump_json()}\n\n"
+                    elif kind == "turn_end":
+                        if turn_text.strip():
+                            streamed_text += "\n\n"
+                            separator = ChatCompletionChunk(
+                                id=chunk_id, model=model,
+                                choices=[StreamChoice(delta=DeltaMessage(content="\n\n"))],
+                            )
+                            yield f"data: {separator.model_dump_json()}\n\n"
+                        turn_text = ""
                     else:
                         response = item
             else:
@@ -1036,14 +1047,14 @@ async def _handle_agent_stream(
         # user-facing preamble is retained, just as in managed-agent streaming.
         remaining = content
         if streamed_text:
-            visible = streamed_text.strip()
+            visible = turn_text.strip()
             if content.startswith(visible):
                 remaining = content[len(visible):]
             elif visible.endswith(content.strip()):
                 remaining = ""
             else:
-                last_turn = visible.rsplit("\n\n", 1)[-1]
-                remaining = content[len(last_turn):] if content.startswith(last_turn) else ""
+                # Avoid duplicating a rewritten/truncated last turn.
+                remaining = ""
         if remaining:
             content_chunk = ChatCompletionChunk(
                 id=chunk_id,
