@@ -31,6 +31,10 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      - name: Test voice streaming
+        working-directory: frontend
+        run: npm test -- src/lib/tts.test.ts src/lib/message-text.test.ts
+
       - name: Download Ollama
         shell: pwsh
         run: |
@@ -52,7 +56,7 @@ jobs:
         shell: pwsh
         run: |
           $config = @{
-            version = "1.0.6"
+            version = "1.0.7"
             bundle = @{
               targets = @("nsis")
               createUpdaterArtifacts = $false
@@ -69,6 +73,6 @@ jobs:
       - name: Upload Windows installer
         uses: actions/upload-artifact@v7
         with:
-          name: OpenJarvis-Windows-Voice
+          name: OpenJarvis-Windows-Voice-LowLatency
           path: frontend/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
           if-no-files-found: error
